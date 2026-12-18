@@ -14,7 +14,9 @@
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.3",
+    "chart.js": "^4.6.3",
     "react": "^19.2.8",
+    "react-chartjs-2": "^6.0.0",
     "react-dom": "^19.2.8",
     "react-router-dom": "^7.18.4",
     "tailwindcss": "^4.3.3"
