@@ -49,5 +49,7 @@ class HealthMetricResponse(ORMResponse):
     source: str | None
     measured_at: datetime = Field(serialization_alias="measuredAt")
     value: float | None
+    value_max: float | None
+    value_min: float | None
     attributes: dict[str, Any] | None
     created_at: datetime = Field(serialization_alias="createdAt")

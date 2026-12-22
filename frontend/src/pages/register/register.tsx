@@ -1,13 +1,13 @@
 import { useState, useEffect } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { generateUsername } from '@/apis/username'
 import { registerUserWithCsv } from '@/apis/users'
-import type { User } from '@/apis/types'
 
 export default function Register() {
+  const navigate = useNavigate()
   const [username, setUsername] = useState('')
   const [csvFile, setCsvFile] = useState<File | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [createdUser, setCreatedUser] = useState<User | null>(null)
   const [submitting, setSubmitting] = useState(false)
   const [generating, setGenerating] = useState(false)
 
@@ -28,14 +28,12 @@ export default function Register() {
     if (!formValid) return
 
     setError(null)
-    setCreatedUser(null)
     setSubmitting(true)
 
     try {
       const user = await registerUserWithCsv(username.trim(), csvFile!)
-      setCreatedUser(user)
-      setUsername('')
-      setCsvFile(null)
+      const search = new URLSearchParams({ username: user.username })
+      navigate(`/dashboard?${search.toString()}`)
     } catch (err) {
       setError(
         err instanceof Error
@@ -146,11 +144,6 @@ export default function Register() {
             </p>
           )}
 
-          {createdUser && (
-            <p className="mt-4 text-sm text-green-700">
-              User created: {createdUser.username} (#{createdUser.id})
-            </p>
-          )}
         </div>
       </div>
     </div>

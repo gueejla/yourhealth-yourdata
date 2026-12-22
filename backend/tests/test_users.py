@@ -15,11 +15,20 @@ HEART_RATE_CSV = (
     b"com.samsung.shealth.tracker.heart_rate,7006011,3\n"
     b"source,com.samsung.health.heart_rate.start_time,"
     b"com.samsung.health.heart_rate.time_offset,"
+    b"com.samsung.health.heart_rate.max,"
+    b"com.samsung.health.heart_rate.min,"
+    b"com.samsung.health.heart_rate.heart_rate\n"
+    b",2026-07-22 18:50:12.000,UTC-0500,110.0,110.0,110.0\n"
+    b",2026-07-22 19:00:21.000,UTC-0500,120.0,90.0,104.0\n"
+    b",not-a-time,UTC-0500,99.0,98.0,99.0\n"
+    b",2026-07-22 19:20:20.000,UTC-0500,120.0,90.0,not-a-number\n"
+)
+LEGACY_HEART_RATE_CSV = (
+    b"com.samsung.shealth.tracker.heart_rate,7006011,3\n"
+    b"source,com.samsung.health.heart_rate.start_time,"
+    b"com.samsung.health.heart_rate.time_offset,"
     b"com.samsung.health.heart_rate.heart_rate\n"
     b",2026-07-22 18:50:12.000,UTC-0500,110.0\n"
-    b",2026-07-22 19:00:21.000,UTC-0500,104.0\n"
-    b",not-a-time,UTC-0500,99.0\n"
-    b",2026-07-22 19:20:20.000,UTC-0500,not-a-number\n"
 )
 
 
@@ -136,6 +145,8 @@ def test_combined_registration_stores_csv(client: TestClient, database: Engine) 
         ).all()
         assert len(metrics) == 2
         assert [metric.value for metric in metrics] == [110.0, 104.0]
+        assert [metric.value_max for metric in metrics] == [110.0, 120.0]
+        assert [metric.value_min for metric in metrics] == [110.0, 90.0]
         assert [metric.source for metric in metrics] == [
             "Samsung Health",
             "Samsung Health",
@@ -145,6 +156,14 @@ def test_combined_registration_stores_csv(client: TestClient, database: Engine) 
     assert [metric["metricType"] for metric in response_metrics.json()] == [
         "heart_rate",
         "heart_rate",
+    ]
+    assert [metric["value_max"] for metric in response_metrics.json()] == [
+        110.0,
+        120.0,
+    ]
+    assert [metric["value_min"] for metric in response_metrics.json()] == [
+        110.0,
+        90.0,
     ]
     measured_at = datetime.fromisoformat(
         response_metrics.json()[0]["measuredAt"],
@@ -201,6 +220,20 @@ def test_unsupported_metric_type_does_not_create_user(client: TestClient) -> Non
     assert response.status_code == 400
     assert response.json()["message"] == "Unsupported metric type: step_count"
     assert client.get("/api/v1/users/alice").status_code == 404
+
+
+def test_legacy_heart_rate_csv_leaves_extremes_empty(client: TestClient) -> None:
+    client.post("/api/v1/users", json={"username": "alice"})
+    response = client.post(
+        "/api/v1/users/alice/health-data",
+        files={"file": ("health.csv", LEGACY_HEART_RATE_CSV, "text/csv")},
+    )
+
+    assert response.status_code == 201
+    metrics = client.get("/api/v1/users/alice/health-data/metrics")
+    assert metrics.status_code == 200
+    assert metrics.json()[0]["value_max"] is None
+    assert metrics.json()[0]["value_min"] is None
 
 
 def test_health_data_upload_conflict_and_ordered_metrics(

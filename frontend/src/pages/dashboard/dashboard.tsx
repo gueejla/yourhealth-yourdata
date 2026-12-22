@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Bar } from 'react-chartjs-2'
 import {
   Chart as ChartJS,
@@ -12,38 +12,71 @@ import {
 import { getHealthMetrics, getUser } from '@/apis/users'
 import type { HealthMetric, User } from '@/apis/types'
 import type { FormEvent } from 'react'
+import { useSearchParams } from 'react-router-dom'
 
 ChartJS.register(CategoryScale, LinearScale, BarElement, Title, Tooltip, Legend)
 
 export default function Dashboard() {
-  const [username, setUsername] = useState('')
+  const [searchParams, setSearchParams] = useSearchParams()
+  const searchUsername = searchParams.get('username')?.trim() ?? ''
+  const [username, setUsername] = useState(searchUsername)
   const [user, setUser] = useState<User | null>(null)
   const [metrics, setMetrics] = useState<HealthMetric[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const handleSubmit = async (event: FormEvent) => {
-    event.preventDefault()
-    const searchedUsername = username.trim()
-    if (!searchedUsername) return
+  useEffect(() => {
+    setUsername(searchUsername)
 
+    if (!searchUsername) {
+      setUser(null)
+      setMetrics([])
+      setError(null)
+      setLoading(false)
+      return
+    }
+
+    let isCurrentSearch = true
     setLoading(true)
     setError(null)
     setUser(null)
     setMetrics([])
 
-    try {
-      const [foundUser, foundMetrics] = await Promise.all([
-        getUser(searchedUsername),
-        getHealthMetrics(searchedUsername),
-      ])
-      setUser(foundUser)
-      setMetrics(foundMetrics)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load user.')
-    } finally {
-      setLoading(false)
+    const loadUser = async () => {
+      try {
+        const [foundUser, foundMetrics] = await Promise.all([
+          getUser(searchUsername),
+          getHealthMetrics(searchUsername),
+        ])
+        if (isCurrentSearch) {
+          setUser(foundUser)
+          setMetrics(foundMetrics)
+        }
+      } catch (err) {
+        if (isCurrentSearch) {
+          setError(err instanceof Error ? err.message : 'Unable to load user.')
+        }
+      } finally {
+        if (isCurrentSearch) setLoading(false)
+      }
     }
+
+    void loadUser()
+    return () => {
+      isCurrentSearch = false
+    }
+  }, [searchUsername])
+
+  const handleSubmit = (event: FormEvent) => {
+    event.preventDefault()
+    const searchedUsername = username.trim()
+    if (!searchedUsername) return
+
+    setSearchParams((currentParams) => {
+      const nextParams = new URLSearchParams(currentParams)
+      nextParams.set('username', searchedUsername)
+      return nextParams
+    })
   }
 
   // Prepare data for the chart
@@ -146,6 +179,8 @@ export default function Dashboard() {
                             <th className="p-3 font-semibold">Source</th>
                             <th className="p-3 font-semibold">Measured</th>
                             <th className="p-3 font-semibold">Value</th>
+                            <th className="p-3 font-semibold">Max</th>
+                            <th className="p-3 font-semibold">Min</th>
                             <th className="p-3 font-semibold">Attributes</th>
                           </tr>
                         </thead>
@@ -160,6 +195,8 @@ export default function Dashboard() {
                                 {new Date(metric.measuredAt).toLocaleString()}
                               </td>
                               <td className="p-3">{metric.value ?? '—'}</td>
+                              <td className="p-3">{metric.value_max ?? '—'}</td>
+                              <td className="p-3">{metric.value_min ?? '—'}</td>
                               <td className="p-3 text-sm text-gray-500">
                                 {metric.attributes
                                   ? JSON.stringify(metric.attributes)

@@ -7,6 +7,8 @@ from datetime import UTC, datetime
 START_TIME_COLUMN = "com.samsung.health.heart_rate.start_time"
 TIME_OFFSET_COLUMN = "com.samsung.health.heart_rate.time_offset"
 HEART_RATE_COLUMN = "com.samsung.health.heart_rate.heart_rate"
+HEART_RATE_MAX_COLUMN = "com.samsung.health.heart_rate.max"
+HEART_RATE_MIN_COLUMN = "com.samsung.health.heart_rate.min"
 SOURCE_NAME = "Samsung Health"
 
 
@@ -20,6 +22,8 @@ class ParsedHealthMetric:
     measured_at: datetime
     value: float
     source: str
+    value_max: float | None = None
+    value_min: float | None = None
 
 
 def parse_samsung_health_csv(raw_csv: bytes) -> list[ParsedHealthMetric]:
@@ -53,6 +57,9 @@ def parse_samsung_health_csv(raw_csv: bytes) -> list[ParsedHealthMetric]:
     except ValueError as exc:
         raise HealthDataCsvError("CSV is missing required heart-rate columns") from exc
 
+    max_index = _optional_column_index(headers, HEART_RATE_MAX_COLUMN)
+    min_index = _optional_column_index(headers, HEART_RATE_MIN_COLUMN)
+
     metrics: list[ParsedHealthMetric] = []
     try:
         for row in reader:
@@ -76,9 +83,28 @@ def parse_samsung_health_csv(raw_csv: bytes) -> list[ParsedHealthMetric]:
                     measured_at=measured_at,
                     value=value,
                     source=SOURCE_NAME,
+                    value_max=_optional_float(row, max_index),
+                    value_min=_optional_float(row, min_index),
                 ),
             )
     except csv.Error as exc:
         raise HealthDataCsvError("CSV format is invalid") from exc
 
     return metrics
+
+
+def _optional_column_index(headers: list[str], column: str) -> int | None:
+    try:
+        return headers.index(column)
+    except ValueError:
+        return None
+
+
+def _optional_float(row: list[str], index: int | None) -> float | None:
+    if index is None:
+        return None
+    try:
+        value = float(row[index].strip())
+    except (IndexError, ValueError):
+        return None
+    return value if math.isfinite(value) else None

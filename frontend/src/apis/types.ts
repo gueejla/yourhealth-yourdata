@@ -10,6 +10,8 @@ export interface HealthMetric {
   source?: string
   measuredAt: string
   value?: number
+  value_max?: number | null
+  value_min?: number | null
   attributes?: Record<string, unknown>
   createdAt: string
 }

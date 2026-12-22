@@ -273,6 +273,8 @@ def _save_health_data(
                 source=metric.source,
                 measured_at=metric.measured_at,
                 value=metric.value,
+                value_max=metric.value_max,
+                value_min=metric.value_min,
             )
             for metric in metrics
         ],

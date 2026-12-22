@@ -81,6 +81,8 @@ class HealthMetric(SQLModel, table=True):
     source: str | None = Field(default=None, max_length=64)
     measured_at: datetime = Field(sa_type=DateTime(timezone=True))
     value: float | None = Field(default=None, sa_type=Float(precision=53))
+    value_max: float | None = Field(default=None, sa_type=Float(precision=53))
+    value_min: float | None = Field(default=None, sa_type=Float(precision=53))
     attributes: dict[str, Any] | None = Field(
         default=None,
         sa_type=JSON().with_variant(JSONB(), "postgresql"),
