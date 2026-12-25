@@ -41,6 +41,9 @@ class HealthDataResponse(ORMResponse):
         serialization_alias="processingCompletedAt",
     )
     error_message: str | None = Field(serialization_alias="errorMessage")
+    attempt_count: int = Field(serialization_alias="attemptCount")
+    rows_processed: int = Field(serialization_alias="rowsProcessed")
+    total_rows: int | None = Field(serialization_alias="totalRows")
 
 
 class HealthMetricResponse(ORMResponse):
@@ -53,3 +56,10 @@ class HealthMetricResponse(ORMResponse):
     value_min: float | None
     attributes: dict[str, Any] | None
     created_at: datetime = Field(serialization_alias="createdAt")
+
+
+class HealthMetricPageResponse(BaseModel):
+    items: list[HealthMetricResponse]
+    limit: int
+    offset: int
+    has_more: bool = Field(serialization_alias="hasMore")

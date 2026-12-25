@@ -36,6 +36,15 @@ class User(SQLModel, table=True):
 
 class HealthData(SQLModel, table=True):
     __tablename__ = "health_data"
+    __table_args__ = (
+        Index(
+            "idx_health_data_processing_queue",
+            "status",
+            "next_attempt_at",
+            "lease_expires_at",
+            "uploaded_at",
+        ),
+    )
 
     id: int | None = Field(
         default=None,
@@ -60,6 +69,27 @@ class HealthData(SQLModel, table=True):
         sa_type=DateTime(timezone=True),
     )
     error_message: str | None = Field(default=None, sa_type=Text)
+    attempt_count: int = Field(
+        default=0,
+        sa_type=Integer,
+        nullable=False,
+        sa_column_kwargs={"server_default": "0"},
+    )
+    rows_processed: int = Field(
+        default=0,
+        sa_type=Integer,
+        nullable=False,
+        sa_column_kwargs={"server_default": "0"},
+    )
+    total_rows: int | None = Field(default=None, sa_type=Integer)
+    next_attempt_at: datetime | None = Field(
+        default=None,
+        sa_type=DateTime(timezone=True),
+    )
+    lease_expires_at: datetime | None = Field(
+        default=None,
+        sa_type=DateTime(timezone=True),
+    )
 
 
 class HealthMetric(SQLModel, table=True):

@@ -19,6 +19,12 @@ uv run alembic upgrade head
 uv run fastapi dev
 ```
 
+In a second terminal, from `backend`, start the CSV worker:
+
+```powershell
+uv run python -m app.worker
+```
+
 The API is available at <http://localhost:8000>. Interactive API documentation is
 at <http://localhost:8000/docs>. To use the frontend's API proxy, run
 `uv run fastapi dev --port 8080`.
@@ -58,14 +64,35 @@ health check.
 - `POST /api/v1/users` creates a user from JSON or registers a user with a CSV
   upload using multipart form data.
 - `GET /api/v1/users/{username}` retrieves a user.
-- `POST /api/v1/users/{username}/health-data` uploads one CSV for an existing user.
-- `GET /api/v1/users/{username}/health-data/metrics` lists metrics in
-  measurement-time order.
+- `POST /api/v1/users/{username}/health-data` queues one CSV for an existing user.
+- `GET /api/v1/users/{username}/health-data` returns processing status and progress.
+- `GET /api/v1/users/{username}/health-data/metrics?limit=100&offset=0` returns
+  one page of completed metrics, ordered by measurement time and ID. `limit`
+  defaults to 100 and cannot exceed 100; `offset` defaults to 0. The response
+  includes `items`, `limit`, `offset`, and `hasMore`.
 
 Passwords supplied during JSON user creation are stored as salted scrypt hashes.
 
-CSV uploads currently support Samsung Health heart-rate exports. Valid rows are
-added to `health_metrics` using `start_time` (converted to UTC with
-`time_offset`), `heart_rate`, and the source label `Samsung Health`; invalid
-data rows are skipped, while an unsupported metric type is rejected. The
-original CSV bytes are retained.
+CSV uploads currently support Samsung Health heart-rate exports. The API stores
+the original CSV bytes and queues the upload; a separate worker parses it in
+configurable batches. Valid rows are added to `health_metrics` using `start_time`
+(converted to UTC with `time_offset`), `heart_rate`, optional `max`/`min`, and the
+source label `Samsung Health`. Invalid data rows are skipped, while an
+unsupported metric type is rejected during upload. Metrics are exposed only after
+processing completes. Transient failures are retried with exponential backoff;
+malformed CSVs are marked failed. The worker reclaims jobs whose processing lease
+expires after a crash.
+
+Worker and upload settings can be configured with environment variables:
+
+- `HEALTH_DATA_BATCH_SIZE` (default `500` source rows per batch)
+- `HEALTH_DATA_MAX_ATTEMPTS` (default `3`)
+- `HEALTH_DATA_RETRY_BASE_SECONDS` (default `5`, doubled after each retry)
+- `HEALTH_DATA_WORKER_POLL_SECONDS` (default `1`)
+- `HEALTH_DATA_WORKER_LEASE_SECONDS` (default `600`)
+- `HEALTH_DATA_MAX_UPLOAD_BYTES` (default `10485760`, or 10 MiB)
+
+A 1 MiB CSV is within the default upload limit. Batch processing limits parsed
+metric memory, though the current database-backed upload path still reads the raw
+CSV bytes into memory; object storage and streaming would be appropriate if files
+grow substantially beyond this size.

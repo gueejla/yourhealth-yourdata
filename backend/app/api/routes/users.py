@@ -1,7 +1,7 @@
 import json
-from collections.abc import Sequence
+import os
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
@@ -14,14 +14,13 @@ from app.core.security import hash_password
 from app.models import HealthData, HealthMetric, User
 from app.schemas import (
     HealthDataResponse,
-    HealthMetricResponse,
+    HealthMetricPageResponse,
     UserCreate,
     UserResponse,
 )
 from app.services.samsung_health import (
     HealthDataCsvError,
-    ParsedHealthMetric,
-    parse_samsung_health_csv,
+    validate_samsung_health_csv,
 )
 
 router = APIRouter(prefix="/users", tags=["users"])
@@ -88,7 +87,7 @@ async def create_user(
         try:
             user_data = _validate_user({"username": form.get("username")})
             raw_csv = await _read_csv(form.get("file"))
-            metrics = _parse_health_metrics(raw_csv)
+            _validate_health_csv(raw_csv)
             _ensure_username_available(session, user_data.username)
 
             user = User(username=user_data.username)
@@ -102,7 +101,8 @@ async def create_user(
                     user_id=user.id,
                     status="PENDING",
                 )
-                _save_health_data(session, health_data, metrics)
+                session.add(health_data)
+                session.commit()
                 session.refresh(user)
             except IntegrityError as exc:
                 session.rollback()
@@ -144,14 +144,16 @@ async def upload_health_data(
     form = await _parse_multipart_form(request)
     try:
         raw_csv = await _read_csv(form.get("file"))
-        metrics = _parse_health_metrics(raw_csv)
+        _validate_health_csv(raw_csv)
         health_data = HealthData(
             raw_csv=raw_csv,
             user_id=user.id,
             status="PENDING",
         )
         try:
-            _save_health_data(session, health_data, metrics)
+            session.add(health_data)
+            session.commit()
+            session.refresh(health_data)
         except IntegrityError as exc:
             session.rollback()
             _raise_integrity_conflict(exc, username)
@@ -161,27 +163,60 @@ async def upload_health_data(
 
 
 @router.get(
-    "/{username}/health-data/metrics",
-    response_model=list[HealthMetricResponse],
+    "/{username}/health-data",
+    response_model=HealthDataResponse | None,
 )
-def get_health_metrics(
+def get_health_data(
     username: str,
     session: Session = Depends(get_session),
-) -> Sequence[HealthMetric]:
+) -> HealthData | None:
     user = _get_user(session, username)
     if user.id is None:
         raise RuntimeError("Persisted user is missing its database ID")
     health_data = session.exec(
         select(HealthData).where(HealthData.user_id == user.id),
     ).first()
-    if health_data is None:
-        return []
+    return health_data
 
-    return session.exec(
+
+@router.get(
+    "/{username}/health-data/metrics",
+    response_model=HealthMetricPageResponse,
+)
+def get_health_metrics(
+    username: str,
+    limit: int = Query(default=100, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    session: Session = Depends(get_session),
+) -> HealthMetricPageResponse:
+    user = _get_user(session, username)
+    if user.id is None:
+        raise RuntimeError("Persisted user is missing its database ID")
+    health_data = session.exec(
+        select(HealthData).where(HealthData.user_id == user.id),
+    ).first()
+    if health_data is None or health_data.status != "COMPLETED":
+        return HealthMetricPageResponse(
+            items=[],
+            limit=limit,
+            offset=offset,
+            has_more=False,
+        )
+
+    metrics = session.exec(
         select(HealthMetric)
         .where(HealthMetric.health_data_id == health_data.id)
-        .order_by(HealthMetric.measured_at.asc()),
+        .order_by(HealthMetric.measured_at.asc(), HealthMetric.id.asc())
+        .offset(offset)
+        .limit(limit + 1),
     ).all()
+    has_more = len(metrics) > limit
+    return HealthMetricPageResponse(
+        items=metrics[:limit],
+        limit=limit,
+        offset=offset,
+        has_more=has_more,
+    )
 
 
 def _validate_user(body: object) -> UserCreate:
@@ -225,7 +260,16 @@ async def _read_csv(file_value: object) -> bytes:
     if not filename or not filename.lower().endswith(".csv"):
         raise _invalid_file_error()
 
-    raw_csv = await file_value.read()
+    max_upload_bytes = int(os.getenv("HEALTH_DATA_MAX_UPLOAD_BYTES", "10485760"))
+    if max_upload_bytes < 1:
+        raise RuntimeError("HEALTH_DATA_MAX_UPLOAD_BYTES must be positive")
+    raw_csv = await file_value.read(max_upload_bytes + 1)
+    if len(raw_csv) > max_upload_bytes:
+        raise APIError(
+            413,
+            "Payload Too Large",
+            f"CSV file exceeds the {max_upload_bytes}-byte upload limit",
+        )
     if not raw_csv:
         raise _invalid_file_error()
     return raw_csv
@@ -248,39 +292,11 @@ def _invalid_file_error() -> APIError:
     )
 
 
-def _parse_health_metrics(raw_csv: bytes) -> list[ParsedHealthMetric]:
+def _validate_health_csv(raw_csv: bytes) -> None:
     try:
-        return parse_samsung_health_csv(raw_csv)
+        validate_samsung_health_csv(raw_csv)
     except HealthDataCsvError as exc:
         raise APIError(400, "Bad Request", str(exc)) from exc
-
-
-def _save_health_data(
-    session: Session,
-    health_data: HealthData,
-    metrics: list[ParsedHealthMetric],
-) -> None:
-    session.add(health_data)
-    session.flush()
-    if health_data.id is None:
-        raise RuntimeError("Database did not assign a health-data ID")
-
-    session.add_all(
-        [
-            HealthMetric(
-                health_data_id=health_data.id,
-                metric_type=metric.metric_type,
-                source=metric.source,
-                measured_at=metric.measured_at,
-                value=metric.value,
-                value_max=metric.value_max,
-                value_min=metric.value_min,
-            )
-            for metric in metrics
-        ],
-    )
-    session.commit()
-    session.refresh(health_data)
 
 
 def _get_user(session: Session, username: str) -> User:

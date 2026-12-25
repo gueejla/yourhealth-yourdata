@@ -1,5 +1,5 @@
 from collections.abc import Generator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -10,6 +10,9 @@ from sqlmodel import Session, SQLModel, create_engine, select
 from app.api.deps import get_session
 from app.main import app
 from app.models import HealthData, HealthMetric, User
+from app.services import health_data_worker
+from app.services.health_data_worker import WorkerSettings, process_next_health_data
+from app.services.samsung_health import iter_samsung_health_csv_batches
 
 HEART_RATE_CSV = (
     b"com.samsung.shealth.tracker.heart_rate,7006011,3\n"
@@ -131,13 +134,27 @@ def test_combined_registration_stores_csv(client: TestClient, database: Engine) 
     assert response.status_code == 201
     assert response.json()["username"] == "alice"
 
+    queued = client.get("/api/v1/users/alice/health-data")
+    assert queued.status_code == 200
+    assert queued.json()["status"] == "PENDING"
+    assert queued.json()["rowsProcessed"] == 0
+    assert client.get("/api/v1/users/alice/health-data/metrics").json()["items"] == []
+
+    assert process_next_health_data(
+        lambda: Session(database),
+        WorkerSettings(batch_size=1),
+    )
+
     with Session(database) as session:
         user = session.exec(select(User).where(User.username == "alice")).one()
         health_data = session.exec(
             select(HealthData).where(HealthData.user_id == user.id),
         ).one()
         assert health_data.raw_csv == HEART_RATE_CSV
-        assert health_data.status == "PENDING"
+        assert health_data.status == "COMPLETED"
+        assert health_data.attempt_count == 1
+        assert health_data.rows_processed == 4
+        assert health_data.total_rows == 4
         metrics = session.exec(
             select(HealthMetric).where(
                 HealthMetric.health_data_id == health_data.id,
@@ -153,20 +170,22 @@ def test_combined_registration_stores_csv(client: TestClient, database: Engine) 
         ]
 
     response_metrics = client.get("/api/v1/users/alice/health-data/metrics")
-    assert [metric["metricType"] for metric in response_metrics.json()] == [
+    assert [
+        metric["metricType"] for metric in response_metrics.json()["items"]
+    ] == [
         "heart_rate",
         "heart_rate",
     ]
-    assert [metric["value_max"] for metric in response_metrics.json()] == [
+    assert [metric["value_max"] for metric in response_metrics.json()["items"]] == [
         110.0,
         120.0,
     ]
-    assert [metric["value_min"] for metric in response_metrics.json()] == [
+    assert [metric["value_min"] for metric in response_metrics.json()["items"]] == [
         110.0,
         90.0,
     ]
     measured_at = datetime.fromisoformat(
-        response_metrics.json()[0]["measuredAt"],
+        response_metrics.json()["items"][0]["measuredAt"],
     )
     assert measured_at == datetime(2026, 7, 22, 23, 50, 12, tzinfo=UTC)
 
@@ -222,7 +241,10 @@ def test_unsupported_metric_type_does_not_create_user(client: TestClient) -> Non
     assert client.get("/api/v1/users/alice").status_code == 404
 
 
-def test_legacy_heart_rate_csv_leaves_extremes_empty(client: TestClient) -> None:
+def test_legacy_heart_rate_csv_leaves_extremes_empty(
+    client: TestClient,
+    database: Engine,
+) -> None:
     client.post("/api/v1/users", json={"username": "alice"})
     response = client.post(
         "/api/v1/users/alice/health-data",
@@ -230,10 +252,14 @@ def test_legacy_heart_rate_csv_leaves_extremes_empty(client: TestClient) -> None
     )
 
     assert response.status_code == 201
+    assert process_next_health_data(
+        lambda: Session(database),
+        WorkerSettings(batch_size=1),
+    )
     metrics = client.get("/api/v1/users/alice/health-data/metrics")
     assert metrics.status_code == 200
-    assert metrics.json()[0]["value_max"] is None
-    assert metrics.json()[0]["value_min"] is None
+    assert metrics.json()["items"][0]["value_max"] is None
+    assert metrics.json()["items"][0]["value_min"] is None
 
 
 def test_health_data_upload_conflict_and_ordered_metrics(
@@ -256,6 +282,11 @@ def test_health_data_upload_conflict_and_ordered_metrics(
         files={"file": ("second.csv", HEART_RATE_CSV, "text/csv")},
     )
     assert conflict.status_code == 409
+    assert client.get("/api/v1/users/alice/health-data/metrics").json()["items"] == []
+    assert process_next_health_data(
+        lambda: Session(database),
+        WorkerSettings(batch_size=1),
+    )
 
     with Session(database) as session:
         health_data = session.exec(select(HealthData)).one()
@@ -281,14 +312,67 @@ def test_health_data_upload_conflict_and_ordered_metrics(
 
     metrics = client.get("/api/v1/users/alice/health-data/metrics")
     assert metrics.status_code == 200
-    assert [metric["metricType"] for metric in metrics.json()] == [
+    assert [metric["metricType"] for metric in metrics.json()["items"]] == [
         "heart_rate",
         "heart_rate",
         "steps",
         "sleep",
     ]
-    assert metrics.json()[0]["value"] == 110.0
-    assert metrics.json()[2]["attributes"] == {"unit": "count"}
+    assert metrics.json()["items"][0]["value"] == 110.0
+    assert metrics.json()["items"][2]["attributes"] == {"unit": "count"}
+
+
+def test_metrics_are_returned_in_pages_of_at_most_100(
+    client: TestClient,
+    database: Engine,
+) -> None:
+    client.post("/api/v1/users", json={"username": "alice"})
+    with Session(database) as session:
+        user = session.exec(select(User).where(User.username == "alice")).one()
+        assert user.id is not None
+        health_data = HealthData(
+            raw_csv=b"",
+            user_id=user.id,
+            status="COMPLETED",
+        )
+        session.add(health_data)
+        session.flush()
+        assert health_data.id is not None
+        session.add_all(
+            [
+                HealthMetric(
+                    health_data_id=health_data.id,
+                    metric_type="steps",
+                    measured_at=datetime(2026, 1, 1, tzinfo=UTC)
+                    + timedelta(seconds=index),
+                    value=index,
+                )
+                for index in range(205)
+            ],
+        )
+        session.commit()
+
+    first_page = client.get("/api/v1/users/alice/health-data/metrics").json()
+    second_page = client.get(
+        "/api/v1/users/alice/health-data/metrics?limit=100&offset=100",
+    ).json()
+    final_page = client.get(
+        "/api/v1/users/alice/health-data/metrics?limit=100&offset=200",
+    ).json()
+
+    assert len(first_page["items"]) == 100
+    assert first_page["offset"] == 0
+    assert first_page["hasMore"] is True
+    assert len(second_page["items"]) == 100
+    assert second_page["items"][0]["value"] == 100
+    assert second_page["hasMore"] is True
+    assert len(final_page["items"]) == 5
+    assert final_page["items"][0]["value"] == 200
+    assert final_page["hasMore"] is False
+    assert (
+        client.get("/api/v1/users/alice/health-data/metrics?limit=101").status_code
+        == 422
+    )
 
 
 def test_metrics_empty_for_existing_user_and_unknown_user_is_not_found(
@@ -296,10 +380,112 @@ def test_metrics_empty_for_existing_user_and_unknown_user_is_not_found(
 ) -> None:
     client.post("/api/v1/users", json={"username": "alice"})
 
-    assert client.get("/api/v1/users/alice/health-data/metrics").json() == []
+    assert client.get("/api/v1/users/alice/health-data").json() is None
+    empty_page = client.get("/api/v1/users/alice/health-data/metrics").json()
+    assert empty_page["items"] == []
+    assert empty_page["hasMore"] is False
     not_found = client.get("/api/v1/users/missing/health-data/metrics")
     assert not_found.status_code == 404
     assert not_found.json()["message"] == "User missing not found"
+
+
+def test_parser_yields_configured_row_batches() -> None:
+    batches = list(iter_samsung_health_csv_batches(HEART_RATE_CSV, batch_size=1))
+
+    assert [batch.rows_processed for batch in batches] == [1, 1, 1, 1]
+    assert [len(batch.metrics) for batch in batches] == [1, 1, 0, 0]
+
+
+def test_worker_persists_progress_for_each_batch(
+    database: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with Session(database) as session:
+        user = User(username="progress-user")
+        session.add(user)
+        session.flush()
+        assert user.id is not None
+        session.add(
+            HealthData(
+                raw_csv=HEART_RATE_CSV,
+                user_id=user.id,
+                status="PENDING",
+            ),
+        )
+        session.commit()
+
+    original_commit_batch = health_data_worker._commit_batch
+    persisted_progress: list[int] = []
+
+    def record_progress(session_factory, claimed, batch, settings):
+        committed = original_commit_batch(session_factory, claimed, batch, settings)
+        if committed:
+            with Session(database) as session:
+                persisted_progress.append(session.exec(select(HealthData)).one().rows_processed)
+        return committed
+
+    monkeypatch.setattr(health_data_worker, "_commit_batch", record_progress)
+    assert process_next_health_data(
+        lambda: Session(database),
+        WorkerSettings(batch_size=1),
+    )
+
+    assert persisted_progress == [1, 2, 3, 4]
+
+
+def test_worker_retries_transient_failure(
+    database: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with Session(database) as session:
+        user = User(username="worker-user")
+        session.add(user)
+        session.flush()
+        assert user.id is not None
+        session.add(
+            HealthData(
+                raw_csv=HEART_RATE_CSV,
+                user_id=user.id,
+                status="PENDING",
+            ),
+        )
+        session.commit()
+
+    original_iterator = health_data_worker.iter_samsung_health_csv_batches
+    calls = 0
+
+    def fail_once(raw_csv: bytes, batch_size: int):
+        nonlocal calls
+        if calls == 0:
+            calls += 1
+            raise RuntimeError("temporary storage error")
+        yield from original_iterator(raw_csv, batch_size)
+
+    monkeypatch.setattr(
+        health_data_worker,
+        "iter_samsung_health_csv_batches",
+        fail_once,
+    )
+    settings = WorkerSettings(
+        batch_size=1,
+        max_attempts=2,
+        retry_base_seconds=0,
+    )
+    session_factory = lambda: Session(database)
+
+    assert process_next_health_data(session_factory, settings)
+    with Session(database) as session:
+        queued = session.exec(select(HealthData)).one()
+        assert queued.status == "PENDING"
+        assert queued.attempt_count == 1
+        assert session.exec(select(HealthMetric)).all() == []
+
+    assert process_next_health_data(session_factory, settings)
+    with Session(database) as session:
+        completed = session.exec(select(HealthData)).one()
+        assert completed.status == "COMPLETED"
+        assert completed.attempt_count == 2
+        assert completed.rows_processed == 4
 
 
 def test_user_collection_get_is_not_implemented(client: TestClient) -> None:

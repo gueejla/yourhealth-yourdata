@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Bar } from 'react-chartjs-2'
 import {
   Chart as ChartJS,
@@ -9,28 +9,43 @@ import {
   Tooltip,
   Legend,
 } from 'chart.js'
-import { getHealthMetrics, getUser } from '@/apis/users'
-import type { HealthMetric, User } from '@/apis/types'
+import {
+  getHealthDataStatus,
+  getHealthMetrics,
+  getUser,
+} from '@/apis/users'
+import type { HealthDataStatus, HealthMetric, User } from '@/apis/types'
 import type { FormEvent } from 'react'
 import { useSearchParams } from 'react-router-dom'
 
 ChartJS.register(CategoryScale, LinearScale, BarElement, Title, Tooltip, Legend)
 
+const HEALTH_METRICS_PAGE_SIZE = 100
+const HEALTH_DATA_STATUS_POLL_MS = 2000
+
 export default function Dashboard() {
   const [searchParams, setSearchParams] = useSearchParams()
   const searchUsername = searchParams.get('username')?.trim() ?? ''
+  const searchUsernameRef = useRef(searchUsername)
+  searchUsernameRef.current = searchUsername
   const [username, setUsername] = useState(searchUsername)
   const [user, setUser] = useState<User | null>(null)
+  const [healthData, setHealthData] = useState<HealthDataStatus | null>(null)
   const [metrics, setMetrics] = useState<HealthMetric[]>([])
+  const [hasMoreMetrics, setHasMoreMetrics] = useState(false)
+  const [loadingMore, setLoadingMore] = useState(false)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
     setUsername(searchUsername)
+    setHealthData(null)
+    setMetrics([])
+    setHasMoreMetrics(false)
+    setLoadingMore(false)
 
     if (!searchUsername) {
       setUser(null)
-      setMetrics([])
       setError(null)
       setLoading(false)
       return
@@ -40,17 +55,26 @@ export default function Dashboard() {
     setLoading(true)
     setError(null)
     setUser(null)
-    setMetrics([])
 
     const loadUser = async () => {
       try {
-        const [foundUser, foundMetrics] = await Promise.all([
+        const [foundUser, status] = await Promise.all([
           getUser(searchUsername),
-          getHealthMetrics(searchUsername),
+          getHealthDataStatus(searchUsername),
         ])
+        const firstPage =
+          status?.status === 'COMPLETED'
+            ? await getHealthMetrics(
+                searchUsername,
+                0,
+                HEALTH_METRICS_PAGE_SIZE,
+              )
+            : null
         if (isCurrentSearch) {
           setUser(foundUser)
-          setMetrics(foundMetrics)
+          setHealthData(status)
+          setMetrics(firstPage?.items ?? [])
+          setHasMoreMetrics(firstPage?.hasMore ?? false)
         }
       } catch (err) {
         if (isCurrentSearch) {
@@ -67,6 +91,53 @@ export default function Dashboard() {
     }
   }, [searchUsername])
 
+  useEffect(() => {
+    if (
+      !searchUsername ||
+      !healthData ||
+      !['PENDING', 'PROCESSING'].includes(healthData.status)
+    ) {
+      return
+    }
+
+    let isCurrentSearch = true
+    let timeout: number
+
+    const pollStatus = async () => {
+      try {
+        const status = await getHealthDataStatus(searchUsername)
+        if (!isCurrentSearch) return
+
+        if (status?.status === 'COMPLETED') {
+          const firstPage = await getHealthMetrics(
+            searchUsername,
+            0,
+            HEALTH_METRICS_PAGE_SIZE,
+          )
+          if (!isCurrentSearch) return
+          setHealthData(status)
+          setMetrics(firstPage.items)
+          setHasMoreMetrics(firstPage.hasMore)
+          setError(null)
+          return
+        }
+
+        setHealthData(status)
+        setError(null)
+      } catch (err) {
+        if (!isCurrentSearch) return
+        setError(err instanceof Error ? err.message : 'Unable to load status.')
+        timeout = window.setTimeout(pollStatus, HEALTH_DATA_STATUS_POLL_MS * 2)
+      }
+    }
+
+    timeout = window.setTimeout(pollStatus, HEALTH_DATA_STATUS_POLL_MS)
+    return () => {
+      isCurrentSearch = false
+      window.clearTimeout(timeout)
+    }
+  }, [healthData, searchUsername])
+
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault()
     const searchedUsername = username.trim()
@@ -77,6 +148,33 @@ export default function Dashboard() {
       nextParams.set('username', searchedUsername)
       return nextParams
     })
+  }
+
+  const handleLoadMore = async () => {
+    if (!searchUsername || !hasMoreMetrics || loadingMore) return
+
+    const requestedUsername = searchUsername
+    setLoadingMore(true)
+    setError(null)
+    try {
+      const nextPage = await getHealthMetrics(
+        requestedUsername,
+        metrics.length,
+        HEALTH_METRICS_PAGE_SIZE,
+      )
+      if (searchUsernameRef.current === requestedUsername) {
+        setMetrics((currentMetrics) => [...currentMetrics, ...nextPage.items])
+        setHasMoreMetrics(nextPage.hasMore)
+      }
+    } catch (err) {
+      if (searchUsernameRef.current === requestedUsername) {
+        setError(err instanceof Error ? err.message : 'Unable to load more metrics.')
+      }
+    } finally {
+      if (searchUsernameRef.current === requestedUsername) {
+        setLoadingMore(false)
+      }
+    }
   }
 
   // Prepare data for the chart
@@ -147,6 +245,41 @@ export default function Dashboard() {
             </div>
           )}
 
+          {healthData && healthData.status !== 'COMPLETED' && (
+            <div
+              role="status"
+              className="mb-6 rounded-md border border-blue-100 bg-blue-50 p-4 text-sm text-blue-800"
+            >
+              {healthData.status === 'PENDING' && (
+                <p>
+                  Upload queued for processing
+                  {healthData.attemptCount > 0 &&
+                    ` (retry ${healthData.attemptCount})`}
+                  .
+                </p>
+              )}
+              {healthData.status === 'PROCESSING' && (
+                <>
+                  <p>Processing upload (attempt {healthData.attemptCount}).</p>
+                  {healthData.totalRows !== null && (
+                    <p className="mt-1">
+                      Processed {healthData.rowsProcessed} of{' '}
+                      {healthData.totalRows} rows
+                      {healthData.totalRows > 0 &&
+                        ` (${Math.floor((healthData.rowsProcessed / healthData.totalRows) * 100)}%)`}
+                      .
+                    </p>
+                  )}
+                </>
+              )}
+              {healthData.status === 'FAILED' && (
+                <p>
+                  Processing failed: {healthData.errorMessage ?? 'Please try again later.'}
+                </p>
+              )}
+            </div>
+          )}
+
           {user && (
             <>
               <section className="w-full bg-gray-50 rounded-md p-6 mb-8 border border-gray-100">
@@ -207,6 +340,18 @@ export default function Dashboard() {
                         </tbody>
                       </table>
                     </div>
+                    {hasMoreMetrics && (
+                      <div className="mt-4 text-center">
+                        <button
+                          type="button"
+                          onClick={handleLoadMore}
+                          disabled={loadingMore}
+                          className="rounded-md bg-blue-600 px-5 py-2 text-sm font-semibold text-white shadow hover:bg-blue-700 disabled:opacity-50"
+                        >
+                          {loadingMore ? 'Loading…' : 'Load more metrics'}
+                        </button>
+                      </div>
+                    )}
                   </>
                 )}
               </section>

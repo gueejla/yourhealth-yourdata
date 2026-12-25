@@ -18,6 +18,11 @@ $procs += Start-Process -FilePath "cmd.exe" `
     -ArgumentList "/c", "cd /d `"$root\backend`" && uv run fastapi dev --host 127.0.0.1 --port 8080" `
     -PassThru -NoNewWindow
 
+Write-Host "Starting health-data worker..." -ForegroundColor Cyan
+$procs += Start-Process -FilePath "cmd.exe" `
+    -ArgumentList "/c", "cd /d `"$root\backend`" && uv run python -m app.worker" `
+    -PassThru -NoNewWindow
+
 Write-Host "Starting frontend (Vite on :5173)..." -ForegroundColor Cyan
 $procs += Start-Process -FilePath "cmd.exe" `
     -ArgumentList "/c", "cd /d `"$root\frontend`" && npm run dev" `
@@ -26,7 +31,7 @@ $procs += Start-Process -FilePath "cmd.exe" `
 Write-Host ""
 Write-Host "Backend:  http://localhost:8080" -ForegroundColor Green
 Write-Host "Frontend: http://localhost:5173" -ForegroundColor Green
-Write-Host "Press Ctrl+C (or close) to stop both." -ForegroundColor Green
+Write-Host "Press Ctrl+C (or close) to stop all processes." -ForegroundColor Green
 Write-Host ""
 
 Wait-Process -Id ($procs.Id) -ErrorAction SilentlyContinue

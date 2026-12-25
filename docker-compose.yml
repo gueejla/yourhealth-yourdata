@@ -31,6 +31,7 @@ services:
       context: ./backend
     environment:
       DATABASE_URL: "postgresql+psycopg://healthdatauser:${POSTGRES_PASSWORD:-123456}@db:5432/healthdatadb"
+      HEALTH_DATA_MAX_UPLOAD_BYTES: ${HEALTH_DATA_MAX_UPLOAD_BYTES:-10485760}
     ports:
       - "127.0.0.1:8080:8080"
     depends_on:
@@ -48,6 +49,22 @@ services:
       timeout: 5s
       retries: 5
       start_period: 10s
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: ./backend
+    environment:
+      DATABASE_URL: "postgresql+psycopg://healthdatauser:${POSTGRES_PASSWORD:-123456}@db:5432/healthdatadb"
+      HEALTH_DATA_BATCH_SIZE: ${HEALTH_DATA_BATCH_SIZE:-500}
+      HEALTH_DATA_MAX_ATTEMPTS: ${HEALTH_DATA_MAX_ATTEMPTS:-3}
+      HEALTH_DATA_RETRY_BASE_SECONDS: ${HEALTH_DATA_RETRY_BASE_SECONDS:-5}
+      HEALTH_DATA_WORKER_POLL_SECONDS: ${HEALTH_DATA_WORKER_POLL_SECONDS:-1}
+      HEALTH_DATA_WORKER_LEASE_SECONDS: ${HEALTH_DATA_WORKER_LEASE_SECONDS:-600}
+    command: ["uv", "run", "--no-sync", "python", "-m", "app.worker"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
     restart: unless-stopped
 
   frontend:
